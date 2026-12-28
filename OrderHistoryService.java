@@ -1,5 +1,7 @@
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -32,7 +34,14 @@ public class OrderHistoryService {
     public static final int CACHE_MAX = 1000;
 
     private final Db db;
-    private final Map<Long, Customer> customerCache = new HashMap<>();
+    /** Ordered by last use; when full, drops the least recently used. Synchronized because even a read reorders it. */
+    private final Map<Long, Customer> customerCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Customer> eldest) {
+                    return size() > CACHE_MAX;
+                }
+            });
 
     public OrderHistoryService(Db db) {
         this.db = db;
@@ -50,14 +59,48 @@ public class OrderHistoryService {
     /** One page of the customer's orders, newest first. The first page is 0. */
     public List<OrderView> page(long customerId, int page, int size) {
         List<Order> all = db.ordersOf(customerId);
-        int from = page * size;
-        if (from >= all.size()) {
+        if (page == 0) {
+            return viewsAfter(all, null, size);
+        }
+        int previousLast = page * size - 1;
+        if (previousLast >= all.size()) {
             return List.of();
         }
-        int to = Math.min(from + size + 1, all.size());
+        return viewsAfter(all, all.get(previousLast).id(), size);
+    }
+
+    /**
+     * The next orders after the cursor, newest first. The cursor is the id of the last order already shown,
+     * or null for the first page. Unlike a page number, it stays correct when new orders arrive.
+     */
+    public List<OrderView> pageAfter(long customerId, Long cursor, int size) {
+        return viewsAfter(db.ordersOf(customerId), cursor, size);
+    }
+
+    private List<OrderView> viewsAfter(List<Order> all, Long cursor, int size) {
+        List<Order> orders = new ArrayList<>();
+        boolean reached = cursor == null;
+        for (Order order : all) {
+            if (orders.size() == size) {
+                break;
+            }
+            if (reached) {
+                orders.add(order);
+            } else {
+                reached = order.id() == cursor;
+            }
+        }
+        if (!reached) {
+            throw new IllegalArgumentException("Unknown cursor: " + cursor);
+        }
+        if (orders.isEmpty()) {
+            return List.of();
+        }
+        // One query for the items of the whole page, not one per order.
+        Map<Long, List<Item>> items = db.itemsOfOrders(orders.stream().map(Order::id).toList());
         List<OrderView> views = new ArrayList<>();
-        for (Order order : all.subList(from, to)) {
-            views.add(new OrderView(order.id(), order.date(), db.itemsOf(order.id())));
+        for (Order order : orders) {
+            views.add(new OrderView(order.id(), order.date(), items.getOrDefault(order.id(), List.of())));
         }
         return views;
     }
